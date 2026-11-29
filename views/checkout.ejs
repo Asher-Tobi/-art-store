@@ -1488,7 +1488,7 @@
                             </div>
                         </div>
                         <p class="card-subtitle">
-                            Choose from card and digital wallet gateways or direct on-chain cryptocurrency settlement (Bitcoin with automatic live Mempool detection, Ethereum, or Solana).
+                            Choose from card and digital wallet gateways or direct on-chain cryptocurrency settlement (Bitcoin via Mempool.space, Ethereum Mainnet, or Solana Mainnet — each with automatic live confirmation).
                         </p>
 
                         <!-- Group A: Authorized Card & PayPal Gateways (Displayed First) -->
@@ -1552,8 +1552,8 @@
                                     <span class="pay-opt-title"><%= opt.label %> (<%= opt.symbol %>)</span>
                                 </span>
                                 <span class="pay-opt-amount" id="btn-amt-<%= key %>"><%= opt.amount %> <%= opt.symbol %></span>
-                                <span class="pay-opt-state <%= opt.key === 'bitcoin' ? 'ready' : '' %>">
-                                    <%= opt.key === 'bitcoin' ? 'Live Mempool Listener' : (opt.walletAddress ? 'On-Chain Transfer' : 'Address Pending') %>
+                                <span class="pay-opt-state <%= (opt.key === 'bitcoin' || opt.key === 'solana' || opt.key === 'ethereum') ? 'ready' : '' %>">
+                                    <%= opt.key === 'bitcoin' ? 'Live Mempool Listener' : opt.key === 'solana' ? 'Live Solana Listener' : opt.key === 'ethereum' ? 'Live Ethereum Listener' : (opt.walletAddress ? 'On-Chain Transfer' : 'Address Pending') %>
                                 </span>
                             </button>
                             <% }) %>
@@ -1603,6 +1603,10 @@
                                 <div class="crypto-status-note">
                                     <% if (key === 'bitcoin') { %>
                                         <strong>Automatic Live Confirmation:</strong> Our Mempool.space listener monitors <code><%= opt.walletAddress %></code> continuously. Once your exact BTC transfer is broadcast and detected, your confirmation slip unlocks automatically — no manual refresh needed.
+                                    <% } else if (key === 'solana') { %>
+                                        <strong>Automatic Live Confirmation:</strong> Our Solana Mainnet listener monitors <code><%= opt.walletAddress %></code> continuously. Once your exact SOL transfer is detected and confirmed on-chain, your confirmation slip unlocks automatically — no manual refresh needed.
+                                    <% } else if (key === 'ethereum') { %>
+                                        <strong>Automatic Live Confirmation:</strong> Our Ethereum Mainnet listener monitors <code><%= opt.walletAddress %></code> continuously. Once your exact ETH transfer is confirmed on-chain, your confirmation slip unlocks automatically — no manual refresh needed.
                                     <% } else { %>
                                         <strong>On-Chain Transfer:</strong> Send the exact quoted <strong><%= opt.symbol %></strong> amount on <strong><%= opt.network %></strong> to the deposit address above, then click Complete Acquisition to register your order dossier and settlement record.
                                     <% } %>
@@ -1631,6 +1635,52 @@
                                         <dd id="btcNoticeAddress"><%= (showInitialBtcNotice && btc_notice.address) ? btc_notice.address : opt.walletAddress %></dd>
                                     </dl>
                                 </div>
+                                <% } else if (key === 'solana') { %>
+                                <div class="btc-notice-card hidden" id="solShippingPrompt" role="status">
+                                    <h3 class="btc-notice-title">Solana Transfer Detected</h3>
+                                    <p class="btc-notice-body">
+                                        Your Solana transfer has been confirmed on the network. Please ensure Steps 1–4 (Customer, Delivery, and Order Review confirmation) are complete, then submit to unlock your Order Confirmation Slip.
+                                    </p>
+                                </div>
+
+                                <%
+                                    const showInitialSolNotice = Boolean(typeof sol_notice !== 'undefined' && sol_notice && activeMethod === 'solana');
+                                %>
+                                <div class="btc-notice-card <%= showInitialSolNotice ? '' : 'hidden' %>" id="solPaymentNotice" role="status">
+                                    <h3 class="btc-notice-title" id="solNoticeTitle"><%= showInitialSolNotice ? sol_notice.title : 'Awaiting Your Solana Transfer' %></h3>
+                                    <p class="btc-notice-body" id="solNoticeBody">
+                                        <%= showInitialSolNotice ? sol_notice.body : '' %>
+                                    </p>
+                                    <dl class="btc-notice-meta">
+                                        <dt>Amount Due</dt>
+                                        <dd id="solNoticeAmount"><%= (showInitialSolNotice && sol_notice.amount) ? sol_notice.amount : opt.amount %> SOL</dd>
+                                        <dt>Deposit Address</dt>
+                                        <dd id="solNoticeAddress"><%= (showInitialSolNotice && sol_notice.address) ? sol_notice.address : opt.walletAddress %></dd>
+                                    </dl>
+                                </div>
+                                <% } else if (key === 'ethereum') { %>
+                                <div class="btc-notice-card hidden" id="ethShippingPrompt" role="status">
+                                    <h3 class="btc-notice-title">Ethereum Transfer Detected</h3>
+                                    <p class="btc-notice-body">
+                                        Your Ethereum transfer has been confirmed on Ethereum Mainnet. Please ensure Steps 1–4 (Customer, Delivery, and Order Review confirmation) are complete, then submit to unlock your Order Confirmation Slip.
+                                    </p>
+                                </div>
+
+                                <%
+                                    const showInitialEthNotice = Boolean(typeof eth_notice !== 'undefined' && eth_notice && activeMethod === 'ethereum');
+                                %>
+                                <div class="btc-notice-card <%= showInitialEthNotice ? '' : 'hidden' %>" id="ethPaymentNotice" role="status">
+                                    <h3 class="btc-notice-title" id="ethNoticeTitle"><%= showInitialEthNotice ? eth_notice.title : 'Awaiting Your Ethereum Transfer' %></h3>
+                                    <p class="btc-notice-body" id="ethNoticeBody">
+                                        <%= showInitialEthNotice ? eth_notice.body : '' %>
+                                    </p>
+                                    <dl class="btc-notice-meta">
+                                        <dt>Amount Due</dt>
+                                        <dd id="ethNoticeAmount"><%= (showInitialEthNotice && eth_notice.amount) ? eth_notice.amount : opt.amount %> ETH</dd>
+                                        <dt>Deposit Address</dt>
+                                        <dd id="ethNoticeAddress"><%= (showInitialEthNotice && eth_notice.address) ? eth_notice.address : opt.walletAddress %></dd>
+                                    </dl>
+                                </div>
                                 <% } %>
                             <% } else { %>
                                 <div class="gateway-notice" style="margin-bottom:0;">
@@ -1646,8 +1696,10 @@
                             <button type="submit" class="btn-primary" id="submitOrderBtn">
                                 <% if (activeMethod === 'bitcoin') { %>
                                     Confirm BTC Transfer &amp; Complete Order (<span id="submitBtnTotal">$<%= formatCurrency(total) %></span> USD)
-                                <% } else if (activeMethod === 'ethereum' || activeMethod === 'solana') { %>
-                                    Complete Acquisition with <%= activeMethod === 'ethereum' ? 'ETH' : 'SOL' %> (<span id="submitBtnTotal">$<%= formatCurrency(total) %></span> USD)
+                                <% } else if (activeMethod === 'solana') { %>
+                                    Confirm SOL Transfer &amp; Complete Order (<span id="submitBtnTotal">$<%= formatCurrency(total) %></span> USD)
+                                <% } else if (activeMethod === 'ethereum') { %>
+                                    Confirm ETH Transfer &amp; Complete Order (<span id="submitBtnTotal">$<%= formatCurrency(total) %></span> USD)
                                 <% } else { %>
                                     Proceed to Payment (<span id="submitBtnTotal">$<%= formatCurrency(total) %></span> USD)
                                 <% } %>
@@ -1729,7 +1781,7 @@
                     </div>
 
                     <div class="trust-list">
-                        <span>Server-verified payment &amp; live BTC Mempool confirmation prior to finalization</span>
+                        <span>Server-verified payment &amp; live BTC / ETH / SOL on-chain confirmation prior to finalization</span>
                         <span><a href="/authenticity">Artwork Documentation</a> · Permanent ART STUDIO Inventory ID records</span>
                         <span><a href="/shipping">Shipping &amp; Transit Coverage</a> · Complimentary standard courier on orders $1,500+</span>
                         <span><a href="/terms">14-Day Return Policy</a> · <a href="/contact">Collector Support</a></span>
@@ -1766,6 +1818,10 @@
             let isSubmitting = false;
             let btcConfirmedUnlock = false;
             let btcListenTimer = null;
+            let solConfirmedUnlock = false;
+            let solListenTimer = null;
+            let ethConfirmedUnlock = false;
+            let ethListenTimer = null;
 
             const latestCryptoQuotes = {
                 bitcoin: '<%= crypto_options.bitcoin.amount %>',
@@ -1780,6 +1836,8 @@
             };
 
             const btcWalletAddress = '<%= crypto_options.bitcoin.walletAddress %>';
+            const solWalletAddress = '<%= crypto_options.solana.walletAddress %>';
+            const ethWalletAddress = '<%= crypto_options.ethereum.walletAddress %>';
 
             const stepTabs = Array.from(document.querySelectorAll('[data-step-tab]'));
             const stepPanels = Array.from(document.querySelectorAll('[data-step-panel]'));
@@ -2005,8 +2063,10 @@
                 const curUsd = usdText || (document.getElementById('submitBtnTotal')?.textContent || '$<%= formatCurrency(total) %>');
                 if (method === 'bitcoin') {
                     submitBtn.innerHTML = `Confirm BTC Transfer &amp; Complete Order (<span id="submitBtnTotal">${curUsd}</span> USD)`;
-                } else if (method === 'ethereum' || method === 'solana') {
-                    submitBtn.innerHTML = `Complete Acquisition with ${cryptoSymbols[method]} (<span id="submitBtnTotal">${curUsd}</span> USD)`;
+                } else if (method === 'solana') {
+                    submitBtn.innerHTML = `Confirm SOL Transfer &amp; Complete Order (<span id="submitBtnTotal">${curUsd}</span> USD)`;
+                } else if (method === 'ethereum') {
+                    submitBtn.innerHTML = `Confirm ETH Transfer &amp; Complete Order (<span id="submitBtnTotal">${curUsd}</span> USD)`;
                 } else {
                     submitBtn.innerHTML = `Proceed to Payment (<span id="submitBtnTotal">${curUsd}</span> USD)`;
                 }
@@ -2099,6 +2159,14 @@
                         const noticeAmt = document.getElementById('btcNoticeAmount');
                         if (noticeAmt && latestCryptoQuotes.bitcoin) {
                             noticeAmt.textContent = `${latestCryptoQuotes.bitcoin} BTC`;
+                        }
+                        const solNoticeAmt = document.getElementById('solNoticeAmount');
+                        if (solNoticeAmt && latestCryptoQuotes.solana) {
+                            solNoticeAmt.textContent = `${latestCryptoQuotes.solana} SOL`;
+                        }
+                        const ethNoticeAmt = document.getElementById('ethNoticeAmount');
+                        if (ethNoticeAmt && latestCryptoQuotes.ethereum) {
+                            ethNoticeAmt.textContent = `${latestCryptoQuotes.ethereum} ETH`;
                         }
                     }
 
@@ -2206,6 +2274,8 @@
                 updateSummaryCryptoDisplay();
                 updateSubmitButtonLabel();
                 syncBitcoinListener();
+                syncSolanaListener();
+                syncEthereumListener();
             }
 
             methodCards.forEach((card) => {
@@ -2289,6 +2359,154 @@
                 }
             }
 
+            // Live Solana Mainnet Listener
+            function showSolNotice(title, body, showMeta = true) {
+                const noticeEl = document.getElementById('solPaymentNotice');
+                const titleEl = document.getElementById('solNoticeTitle');
+                const bodyEl = document.getElementById('solNoticeBody');
+                const amtEl = document.getElementById('solNoticeAmount');
+                const addrEl = document.getElementById('solNoticeAddress');
+                if (!noticeEl) return;
+                if (titleEl) titleEl.textContent = title;
+                if (bodyEl) bodyEl.textContent = body;
+                if (amtEl) amtEl.textContent = `${latestCryptoQuotes.solana || '0'} SOL`;
+                if (addrEl) addrEl.textContent = solWalletAddress;
+                const metaEl = noticeEl.querySelector('.btc-notice-meta');
+                if (metaEl) metaEl.classList.toggle('hidden', !showMeta);
+                noticeEl.classList.remove('hidden');
+                noticeEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+
+            function hideSolNotice() {
+                document.getElementById('solPaymentNotice')?.classList.add('hidden');
+            }
+
+            async function fetchSolanaListenStatus(forceRefresh = false) {
+                const qs = new URLSearchParams({
+                    expected_sol: latestCryptoQuotes.solana || '0',
+                    cid
+                });
+                if (forceRefresh) qs.set('refresh', '1');
+                const res = await fetch('/api/solana/listen?' + qs.toString(), {
+                    credentials: 'include',
+                    cache: 'no-store'
+                });
+                return res.json();
+            }
+
+            async function checkSolanaNetworkSilently() {
+                if ((methodInput?.value || '') !== 'solana' || isSubmitting) return;
+                try {
+                    const data = await fetchSolanaListenStatus(false);
+                    if (data.status === 'detected' || data.status === 'confirmed') {
+                        hideSolNotice();
+                        if (allPrerequisiteStepsValid(true)) {
+                            solConfirmedUnlock = true;
+                            isSubmitting = true;
+                            saveDraft();
+                            if (submitBtn) {
+                                submitBtn.disabled = true;
+                                submitBtn.textContent = 'Solana Confirmed — Generating Slip...';
+                            }
+                            form?.submit();
+                        } else {
+                            document.getElementById('solShippingPrompt')?.classList.remove('hidden');
+                        }
+                    } else if (data.status === 'partial') {
+                        showSolNotice(
+                            'Partial Solana Transfer Received',
+                            `We detected ${data.receivedSol} SOL so far. Please send the remaining balance — your order confirmation slip will appear automatically once full payment arrives.`
+                        );
+                    }
+                } catch {
+                    // Silent background check retry
+                }
+            }
+
+            function syncSolanaListener() {
+                if (solListenTimer) {
+                    window.clearInterval(solListenTimer);
+                    solListenTimer = null;
+                }
+                if ((methodInput?.value || '') === 'solana' && solWalletAddress) {
+                    solListenTimer = window.setInterval(checkSolanaNetworkSilently, 5000);
+                }
+            }
+
+            // Live Ethereum Mainnet Listener
+            function showEthNotice(title, body, showMeta = true) {
+                const noticeEl = document.getElementById('ethPaymentNotice');
+                const titleEl = document.getElementById('ethNoticeTitle');
+                const bodyEl = document.getElementById('ethNoticeBody');
+                const amtEl = document.getElementById('ethNoticeAmount');
+                const addrEl = document.getElementById('ethNoticeAddress');
+                if (!noticeEl) return;
+                if (titleEl) titleEl.textContent = title;
+                if (bodyEl) bodyEl.textContent = body;
+                if (amtEl) amtEl.textContent = `${latestCryptoQuotes.ethereum || '0'} ETH`;
+                if (addrEl) addrEl.textContent = ethWalletAddress;
+                const metaEl = noticeEl.querySelector('.btc-notice-meta');
+                if (metaEl) metaEl.classList.toggle('hidden', !showMeta);
+                noticeEl.classList.remove('hidden');
+                noticeEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+
+            function hideEthNotice() {
+                document.getElementById('ethPaymentNotice')?.classList.add('hidden');
+            }
+
+            async function fetchEthereumListenStatus(forceRefresh = false) {
+                const qs = new URLSearchParams({
+                    expected_eth: latestCryptoQuotes.ethereum || '0',
+                    cid
+                });
+                if (forceRefresh) qs.set('refresh', '1');
+                const res = await fetch('/api/ethereum/listen?' + qs.toString(), {
+                    credentials: 'include',
+                    cache: 'no-store'
+                });
+                return res.json();
+            }
+
+            async function checkEthereumNetworkSilently() {
+                if ((methodInput?.value || '') !== 'ethereum' || isSubmitting) return;
+                try {
+                    const data = await fetchEthereumListenStatus(false);
+                    if (data.status === 'detected' || data.status === 'confirmed') {
+                        hideEthNotice();
+                        if (allPrerequisiteStepsValid(true)) {
+                            ethConfirmedUnlock = true;
+                            isSubmitting = true;
+                            saveDraft();
+                            if (submitBtn) {
+                                submitBtn.disabled = true;
+                                submitBtn.textContent = 'Ethereum Confirmed — Generating Slip...';
+                            }
+                            form?.submit();
+                        } else {
+                            document.getElementById('ethShippingPrompt')?.classList.remove('hidden');
+                        }
+                    } else if (data.status === 'partial') {
+                        showEthNotice(
+                            'Partial Ethereum Transfer Received',
+                            `We detected ${data.receivedEth} ETH so far. Please send the remaining balance — your order confirmation slip will appear automatically once full payment arrives.`
+                        );
+                    }
+                } catch {
+                    // Silent background check retry
+                }
+            }
+
+            function syncEthereumListener() {
+                if (ethListenTimer) {
+                    window.clearInterval(ethListenTimer);
+                    ethListenTimer = null;
+                }
+                if ((methodInput?.value || '') === 'ethereum' && ethWalletAddress) {
+                    ethListenTimer = window.setInterval(checkEthereumNetworkSilently, 5000);
+                }
+            }
+
             // SessionStorage Draft Persistence across refreshes
             const DRAFT_FIELDS = [
                 'name', 'email', 'phone', 'country', 'address',
@@ -2348,7 +2566,7 @@
 
             if (form) {
                 form.addEventListener('submit', async (e) => {
-                    if (btcConfirmedUnlock) {
+                    if (btcConfirmedUnlock || solConfirmedUnlock || ethConfirmedUnlock) {
                         return;
                     }
                     if (isSubmitting) {
@@ -2423,6 +2641,108 @@
                         return;
                     }
 
+                    if (method === 'solana') {
+                        e.preventDefault();
+                        isSubmitting = true;
+                        if (submitBtn) {
+                            submitBtn.disabled = true;
+                            submitBtn.textContent = 'Checking Solana Network...';
+                        }
+                        try {
+                            const status = await fetchSolanaListenStatus(true);
+                            if (status.status === 'detected' || status.status === 'confirmed') {
+                                hideSolNotice();
+                                solConfirmedUnlock = true;
+                                saveDraft();
+                                if (submitBtn) {
+                                    submitBtn.textContent = 'Solana Confirmed — Generating Slip...';
+                                }
+                                form.submit();
+                                return;
+                            }
+                            if (status.status === 'partial') {
+                                showSolNotice(
+                                    'Partial Solana Transfer Received',
+                                    `We detected ${status.receivedSol} SOL so far. Please send the remaining balance to unlock your order confirmation slip automatically.`
+                                );
+                            } else if (status.status === 'unavailable') {
+                                showSolNotice(
+                                    'Checking Solana Network',
+                                    'Unable to reach Solana RPC right now. Please wait a few seconds and click Confirm again.',
+                                    false
+                                );
+                            } else {
+                                showSolNotice(
+                                    'Awaiting Your Solana Transfer',
+                                    'No Solana transfer has been detected yet. Please send your payment first — your order confirmation slip will appear automatically once your transfer is confirmed.'
+                                );
+                            }
+                        } catch {
+                            showSolNotice(
+                                'Checking Solana Network',
+                                'Please ensure your Solana transfer has been confirmed on-chain, then try again in a few moments.'
+                            );
+                        } finally {
+                            isSubmitting = false;
+                            if (submitBtn) {
+                                submitBtn.disabled = false;
+                                updateSubmitButtonLabel();
+                            }
+                        }
+                        return;
+                    }
+
+                    if (method === 'ethereum') {
+                        e.preventDefault();
+                        isSubmitting = true;
+                        if (submitBtn) {
+                            submitBtn.disabled = true;
+                            submitBtn.textContent = 'Checking Ethereum Network...';
+                        }
+                        try {
+                            const status = await fetchEthereumListenStatus(true);
+                            if (status.status === 'detected' || status.status === 'confirmed') {
+                                hideEthNotice();
+                                ethConfirmedUnlock = true;
+                                saveDraft();
+                                if (submitBtn) {
+                                    submitBtn.textContent = 'Ethereum Confirmed — Generating Slip...';
+                                }
+                                form.submit();
+                                return;
+                            }
+                            if (status.status === 'partial') {
+                                showEthNotice(
+                                    'Partial Ethereum Transfer Received',
+                                    `We detected ${status.receivedEth} ETH so far. Please send the remaining balance to unlock your order confirmation slip automatically.`
+                                );
+                            } else if (status.status === 'unavailable') {
+                                showEthNotice(
+                                    'Checking Ethereum Network',
+                                    'Unable to reach Ethereum RPC right now. Please wait a few seconds and click Confirm again.',
+                                    false
+                                );
+                            } else {
+                                showEthNotice(
+                                    'Awaiting Your Ethereum Transfer',
+                                    'No Ethereum transfer has been detected yet. Please send your payment first — your order confirmation slip will appear automatically once your transfer is confirmed.'
+                                );
+                            }
+                        } catch {
+                            showEthNotice(
+                                'Checking Ethereum Network',
+                                'Please ensure your Ethereum transfer has been confirmed on-chain, then try again in a few moments.'
+                            );
+                        } finally {
+                            isSubmitting = false;
+                            if (submitBtn) {
+                                submitBtn.disabled = false;
+                                updateSubmitButtonLabel();
+                            }
+                        }
+                        return;
+                    }
+
                     isSubmitting = true;
                     saveDraft();
                     if (submitBtn) {
@@ -2438,6 +2758,8 @@
             updateSummaryCryptoDisplay();
             updateSubmitButtonLabel();
             syncBitcoinListener();
+            syncSolanaListener();
+            syncEthereumListener();
             goToStep(initialStep);
         })();
     </script>

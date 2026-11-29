@@ -598,18 +598,20 @@
                         </div>
                         <% if (key === 'bitcoin') { %>
                             <span class="verification-pill live">Live Mempool.space Listener</span>
+                        <% } else if (key === 'solana') { %>
+                            <span class="verification-pill live">Live Solana Listener</span>
                         <% } else { %>
-                            <span class="verification-pill manual">Direct Wallet Settlement</span>
+                            <span class="verification-pill live">Live Ethereum Listener</span>
                         <% } %>
                     </div>
 
                     <p class="network-desc">
                         <% if (key === 'bitcoin') { %>
                             Bitcoin transfers are monitored automatically via Mempool.space against the studio deposit address below. Once the incoming transfer is detected in the mempool or confirmed on-chain, your order confirmation slip is unlocked automatically.
-                        <% } else if (key === 'ethereum') { %>
-                            Send ETH directly on Ethereum Mainnet (ERC-20). Note: automated on-chain listening is currently active for Bitcoin; Ethereum transfers are registered at checkout and verified manually by our Collector Desk before dispatch.
+                        <% } else if (key === 'solana') { %>
+                            Solana transfers are monitored automatically on Solana Mainnet against the studio deposit address below. Once your incoming SOL transfer is confirmed on-chain, your order confirmation slip is unlocked automatically.
                         <% } else { %>
-                            Send SOL directly on Solana Mainnet. Note: automated on-chain listening is currently active for Bitcoin; Solana transfers are registered at checkout and verified manually by our Collector Desk before dispatch.
+                            Ethereum transfers are monitored automatically on Ethereum Mainnet against the studio deposit address below. Once your incoming ETH transfer is confirmed on-chain, your order confirmation slip is unlocked automatically.
                         <% } %>
                     </p>
 

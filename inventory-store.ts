@@ -95,6 +95,7 @@ export interface PersistedOrderRecord {
   payment_status: string;
   payment_txid?: string;
   payment_received_btc?: string;
+  payment_received_amount?: string;
   payment_block_height?: number;
   created_at_ms?: number;
   subtotal: number;

@@ -1037,24 +1037,42 @@
     "createdAt": "2026-11-21T12:56:16.431Z"
   },
   "visitor_analytics": {
-    "totalUniqueVisitors": 1,
-    "totalPageViews": 1,
+    "totalUniqueVisitors": 7,
+    "totalPageViews": 16,
+    "lastVisitedAt": "2026-11-29T11:01:40.474Z",
     "daily": {
       "2026-11-21": {
         "uniqueVisitors": 1,
         "pageViews": 1
+      },
+      "2026-11-28": {
+        "uniqueVisitors": 3,
+        "pageViews": 10
+      },
+      "2026-11-29": {
+        "uniqueVisitors": 3,
+        "pageViews": 5
       }
     },
     "pageViewsByPath": {
-      "/": 1
+      "/": 10,
+      "/crypto-checkout": 3,
+      "/checkout": 3
     },
     "seenVisitorIds": [
-      "9e3b02dad67dd31f21d8e4a6"
+      "9e3b02dad67dd31f21d8e4a6",
+      "3ece4191b8d678cca8e72c38",
+      "faa166e5cb36f19b385055e1",
+      "5a8667a891d35a158fc9930a",
+      "7aa8e363866b1284411d0354",
+      "b7a90b1157776357928ade33",
+      "320a4e19bde74ddb5b8e8f63"
     ],
+    "activeDay": "2026-11-29",
     "activeDayVisitorIds": [
-      "9e3b02dad67dd31f21d8e4a6"
-    ],
-    "activeDay": "2026-11-21",
-    "lastVisitedAt": "2026-11-21T13:04:03.365Z"
+      "7aa8e363866b1284411d0354",
+      "b7a90b1157776357928ade33",
+      "320a4e19bde74ddb5b8e8f63"
+    ]
   }
 }

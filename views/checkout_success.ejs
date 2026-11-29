@@ -395,15 +395,17 @@
     <%
         const isCrypto = order.payment_method === 'bitcoin' || order.payment_method === 'ethereum' || order.payment_method === 'solana';
         const isBtc = order.payment_method === 'bitcoin';
+        const isSol = order.payment_method === 'solana';
+        const isEth = order.payment_method === 'ethereum';
         const isConfirmed = order.payment_status === 'confirmed' || order.payment_status === 'paid';
-        const isMempool = order.payment_status === 'mempool';
+        const isMempool = order.payment_status === 'mempool' || order.payment_status === 'detected';
         const displayDate = order.order_date
             ? new Date(order.order_date).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })
             : new Date(order.created_at_ms || Date.now()).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
         const statusLabel = isConfirmed
-            ? (isBtc ? 'Bitcoin Confirmed' : 'Paid (Verified)')
+            ? (isBtc ? 'Bitcoin Confirmed' : isSol ? 'Solana Confirmed' : isEth ? 'Ethereum Confirmed' : 'Paid (Verified)')
             : isMempool
-            ? 'Detected (Mempool)'
+            ? (isSol ? 'Detected (Confirming Finality)' : isEth ? 'Detected (Confirming Blocks)' : 'Detected (Mempool)')
             : 'Pending On-Chain Transfer';
         const statusColor = isConfirmed ? 'var(--green)' : 'var(--gold)';
     %>
@@ -424,6 +426,14 @@
                     Step 06 of 06 · Bitcoin Payment Confirmed
                 <% } else if (isBtc && isMempool) { %>
                     Step 06 of 06 · Bitcoin Transfer Detected in Mempool
+                <% } else if (isSol && isConfirmed) { %>
+                    Step 06 of 06 · Solana Payment Confirmed
+                <% } else if (isSol && isMempool) { %>
+                    Step 06 of 06 · Solana Transfer Detected · Confirming Finality
+                <% } else if (isEth && isConfirmed) { %>
+                    Step 06 of 06 · Ethereum Payment Confirmed
+                <% } else if (isEth && isMempool) { %>
+                    Step 06 of 06 · Ethereum Transfer Detected · Confirming Blocks
                 <% } else if (isCrypto) { %>
                     Step 06 of 06 · Order Registered · Complete <%= order.payment_symbol %> Transfer
                 <% } else { %>
@@ -437,6 +447,14 @@
                     Your Bitcoin payment for order <strong>#<%= order.reference %></strong> is confirmed on the Bitcoin blockchain. Our curatorial and fine art logistics team has logged your acquisition and will email crating and courier tracking details to <strong><%= order.email %></strong>.
                 <% } else if (isBtc && isMempool) { %>
                     Your Bitcoin transaction for order <strong>#<%= order.reference %></strong> has been detected on the Bitcoin network and is confirming in mempool. Your acquisition is secured and updates to <strong><%= order.email %></strong> will follow automatically.
+                <% } else if (isSol && isConfirmed) { %>
+                    Your Solana payment for order <strong>#<%= order.reference %></strong> is finalized on Solana Mainnet. Our curatorial and fine art logistics team has logged your acquisition and will email crating and courier tracking details to <strong><%= order.email %></strong>.
+                <% } else if (isSol && isMempool) { %>
+                    Your Solana transaction for order <strong>#<%= order.reference %></strong> has been confirmed on Solana and is awaiting network finality. Your acquisition is secured and updates to <strong><%= order.email %></strong> will follow automatically.
+                <% } else if (isEth && isConfirmed) { %>
+                    Your Ethereum payment for order <strong>#<%= order.reference %></strong> is confirmed on Ethereum Mainnet. Our curatorial and fine art logistics team has logged your acquisition and will email crating and courier tracking details to <strong><%= order.email %></strong>.
+                <% } else if (isEth && isMempool) { %>
+                    Your Ethereum transaction for order <strong>#<%= order.reference %></strong> has been detected on Ethereum Mainnet and is awaiting additional block confirmations. Your acquisition is secured and updates to <strong><%= order.email %></strong> will follow automatically.
                 <% } else if (isCrypto) { %>
                     Your order <strong>#<%= order.reference %></strong> has been registered. Please complete your <strong><%= order.payment_symbol %></strong> transfer using the settlement coordinates below so our logistics desk can finalize dispatch to <strong><%= order.email %></strong>.
                 <% } else { %>
@@ -484,12 +502,20 @@
                     <% if (order.payment_txid) { %>
                     <div class="tx-receipt">
                         Transaction:
-                        <a href="https://mempool.space/tx/<%= order.payment_txid %>" target="_blank" rel="noopener noreferrer"><%= order.payment_txid %></a>
+                        <% if (isSol) { %>
+                            <a href="https://solscan.io/tx/<%= order.payment_txid %>" target="_blank" rel="noopener noreferrer"><%= order.payment_txid %></a>
+                        <% } else if (isEth) { %>
+                            <a href="https://etherscan.io/tx/<%= order.payment_txid %>" target="_blank" rel="noopener noreferrer"><%= order.payment_txid %></a>
+                        <% } else { %>
+                            <a href="https://mempool.space/tx/<%= order.payment_txid %>" target="_blank" rel="noopener noreferrer"><%= order.payment_txid %></a>
+                        <% } %>
                         <% if (order.payment_received_btc) { %>
                             · Received: <span class="mono"><%= order.payment_received_btc %> BTC</span>
+                        <% } else if (order.payment_received_amount) { %>
+                            · Received: <span class="mono"><%= order.payment_received_amount %> <%= order.payment_symbol %></span>
                         <% } %>
                         <% if (order.payment_block_height) { %>
-                            · Block #<span class="mono"><%= order.payment_block_height %></span>
+                            · <%= isSol ? 'Slot' : 'Block' %> #<span class="mono"><%= order.payment_block_height %></span>
                         <% } %>
                     </div>
                     <% } %>
@@ -597,13 +623,14 @@
     </footer>
 
     <script src="/static/js/cart-sync.js"></script>
-    <% if (isBtc && order.payment_status !== 'confirmed') { %>
+    <% if ((isBtc || isSol || isEth) && order.payment_status !== 'confirmed') { %>
     <script>
         (() => {
             const ref = '<%= order.reference %>';
+            const endpoint = '<%= isSol ? "/api/solana/listen" : isEth ? "/api/ethereum/listen" : "/api/bitcoin/listen" %>';
             const pollTimer = window.setInterval(async () => {
                 try {
-                    const res = await fetch('/api/bitcoin/listen?reference=' + encodeURIComponent(ref), {
+                    const res = await fetch(endpoint + '?reference=' + encodeURIComponent(ref), {
                         credentials: 'include',
                         cache: 'no-store'
                     });

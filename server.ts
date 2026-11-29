@@ -48,6 +48,8 @@ declare module "express-session" {
     cartId?: string;
     order?: Order;
     btcCheckoutStartedAt?: number;
+    solCheckoutStartedAt?: number;
+    ethCheckoutStartedAt?: number;
     checkoutTokens?: string[];
     flashes?: string[];
     isAdmin?: boolean;
@@ -393,6 +395,8 @@ function regenerateAndIssueAdminSession(
   const preservedCartId = req.session.cartId;
   const preservedOrder = req.session.order;
   const preservedBtcStarted = req.session.btcCheckoutStartedAt;
+  const preservedSolStarted = req.session.solCheckoutStartedAt;
+  const preservedEthStarted = req.session.ethCheckoutStartedAt;
   const preservedTokens = req.session.checkoutTokens;
 
   req.session.regenerate((err) => {
@@ -404,6 +408,8 @@ function regenerateAndIssueAdminSession(
     if (preservedCartId !== undefined) req.session.cartId = preservedCartId;
     if (preservedOrder !== undefined) req.session.order = preservedOrder;
     if (preservedBtcStarted !== undefined) req.session.btcCheckoutStartedAt = preservedBtcStarted;
+    if (preservedSolStarted !== undefined) req.session.solCheckoutStartedAt = preservedSolStarted;
+    if (preservedEthStarted !== undefined) req.session.ethCheckoutStartedAt = preservedEthStarted;
     if (preservedTokens !== undefined) req.session.checkoutTokens = preservedTokens;
     if (flashes.length > 0) req.session.flashes = flashes;
 
@@ -1996,6 +2002,898 @@ async function checkBitcoinPaymentStatus(params: {
   };
 }
 
+const SOLANA_RPC_URL =
+  (process.env.SOLANA_RPC_URL || "https://api.mainnet-beta.solana.com").trim();
+const SOLANA_FALLBACK_RPC_URL = "https://solana-rpc.publicnode.com";
+
+interface SolanaSignatureItem {
+  signature: string;
+  slot?: number;
+  err?: unknown;
+  blockTime?: number | null;
+  confirmationStatus?: "processed" | "confirmed" | "finalized" | string;
+}
+
+interface SolanaParsedTx {
+  signature: string;
+  lamportsToAddr: number;
+  slot: number | null;
+  blockTime: number | null;
+  confirmationStatus: string;
+}
+
+interface SolanaListenerResult {
+  status: "listening" | "partial" | "detected" | "confirmed" | "unavailable";
+  address: string;
+  solanaRpcUrl: string;
+  expectedSol: string;
+  expectedLamports: number;
+  receivedSol: string;
+  receivedLamports: number;
+  txid: string | null;
+  confirmed: boolean;
+  slot: number | null;
+  txCount: number;
+  checkedAt: string;
+  message: string;
+}
+
+const solanaTxCache = new Map<
+  string,
+  { txs: SolanaParsedTx[]; signatureCount: number; fetchedAt: number; rpcUrl: string }
+>();
+const solanaTxDetailCache = new Map<
+  string,
+  {
+    accountKeys: string[];
+    preBalances: number[];
+    postBalances: number[];
+    slot: number | null;
+    blockTime: number | null;
+    err: unknown;
+  }
+>();
+
+async function postSolanaRpc<T>(
+  method: string,
+  params: unknown[]
+): Promise<{ ok: boolean; result: T | null; rpcUrl: string }> {
+  const endpoints = (process.env.SOLANA_RPC_URL || "").trim()
+    ? [SOLANA_RPC_URL]
+    : [SOLANA_RPC_URL, SOLANA_FALLBACK_RPC_URL];
+
+  for (const rpcUrl of endpoints) {
+    try {
+      const response = await fetch(rpcUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method,
+          params,
+        }),
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!response.ok) continue;
+      const parsed = (await response.json()) as {
+        result?: T;
+        error?: unknown;
+      };
+      if (parsed && !parsed.error && parsed.result !== undefined) {
+        return { ok: true, result: parsed.result, rpcUrl };
+      }
+    } catch {
+      // Try next RPC endpoint
+    }
+  }
+  return { ok: false, result: null, rpcUrl: endpoints[0] };
+}
+
+function extractSolanaAccountKeys(rawKeys: unknown): string[] {
+  if (!Array.isArray(rawKeys)) return [];
+  return rawKeys
+    .map((entry) => {
+      if (typeof entry === "string") return entry;
+      if (entry && typeof entry === "object" && "pubkey" in entry) {
+        return String((entry as { pubkey?: unknown }).pubkey || "");
+      }
+      return "";
+    })
+    .filter(Boolean);
+}
+
+async function fetchSolanaAddressTxs(
+  address: string,
+  forceRefresh = false,
+  cutoffSec = 0,
+  orderReference?: string
+): Promise<{
+  ok: boolean;
+  txs: SolanaParsedTx[];
+  signatureCount: number;
+  rpcUrl: string;
+}> {
+  const cleanAddress = address.trim();
+  const now = Date.now();
+  const cached = solanaTxCache.get(cleanAddress);
+  if (!forceRefresh && cached && now - cached.fetchedAt < 4000) {
+    return {
+      ok: true,
+      txs: cached.txs,
+      signatureCount: cached.signatureCount,
+      rpcUrl: cached.rpcUrl,
+    };
+  }
+
+  const sigRes = await postSolanaRpc<SolanaSignatureItem[]>(
+    "getSignaturesForAddress",
+    [cleanAddress, { limit: 15, commitment: "confirmed" }]
+  );
+
+  if (!sigRes.ok || !Array.isArray(sigRes.result)) {
+    return {
+      ok: false,
+      txs: cached?.txs ?? [],
+      signatureCount: cached?.signatureCount ?? 0,
+      rpcUrl: sigRes.rpcUrl,
+    };
+  }
+
+  const candidates = sigRes.result.filter((item) => {
+    if (!item || !item.signature || item.err !== null) return false;
+    const claimedBy = consumedBitcoinTxids.get(item.signature);
+    if (claimedBy && claimedBy !== orderReference) return false;
+    if (cutoffSec && item.blockTime && item.blockTime < cutoffSec) return false;
+    return true;
+  });
+
+  const parsedTxs: SolanaParsedTx[] = [];
+  for (const item of candidates.slice(0, 10)) {
+    let detail = solanaTxDetailCache.get(item.signature);
+    if (!detail) {
+      const txRes = await postSolanaRpc<{
+        slot?: number;
+        blockTime?: number | null;
+        meta?: {
+          err?: unknown;
+          preBalances?: number[];
+          postBalances?: number[];
+        } | null;
+        transaction?: {
+          message?: {
+            accountKeys?: unknown[];
+          };
+        };
+      } | null>("getTransaction", [
+        item.signature,
+        {
+          encoding: "json",
+          maxSupportedTransactionVersion: 0,
+          commitment: "confirmed",
+        },
+      ]);
+
+      if (!txRes.ok || !txRes.result || !txRes.result.meta) {
+        continue;
+      }
+
+      const accountKeys = extractSolanaAccountKeys(
+        txRes.result.transaction?.message?.accountKeys
+      );
+      detail = {
+        accountKeys,
+        preBalances: Array.isArray(txRes.result.meta.preBalances)
+          ? txRes.result.meta.preBalances
+          : [],
+        postBalances: Array.isArray(txRes.result.meta.postBalances)
+          ? txRes.result.meta.postBalances
+          : [],
+        slot:
+          typeof txRes.result.slot === "number"
+            ? txRes.result.slot
+            : typeof item.slot === "number"
+              ? item.slot
+              : null,
+        blockTime:
+          typeof txRes.result.blockTime === "number"
+            ? txRes.result.blockTime
+            : typeof item.blockTime === "number"
+              ? item.blockTime
+              : null,
+        err: txRes.result.meta.err ?? null,
+      };
+      solanaTxDetailCache.set(item.signature, detail);
+      if (solanaTxDetailCache.size > 400) {
+        const firstKey = solanaTxDetailCache.keys().next().value;
+        if (firstKey) solanaTxDetailCache.delete(firstKey);
+      }
+    }
+
+    if (detail.err !== null) continue;
+    const addrIdx = detail.accountKeys.indexOf(cleanAddress);
+    if (addrIdx < 0) continue;
+
+    const pre = Number(detail.preBalances[addrIdx] ?? 0);
+    const post = Number(detail.postBalances[addrIdx] ?? 0);
+    const lamportsToAddr = Math.max(0, Math.round(post - pre));
+    if (lamportsToAddr <= 0) continue;
+
+    parsedTxs.push({
+      signature: item.signature,
+      lamportsToAddr,
+      slot: detail.slot,
+      blockTime: detail.blockTime,
+      confirmationStatus: String(item.confirmationStatus || "confirmed"),
+    });
+  }
+
+  solanaTxCache.set(cleanAddress, {
+    txs: parsedTxs,
+    signatureCount: sigRes.result.length,
+    fetchedAt: now,
+    rpcUrl: sigRes.rpcUrl,
+  });
+
+  return {
+    ok: true,
+    txs: parsedTxs,
+    signatureCount: sigRes.result.length,
+    rpcUrl: sigRes.rpcUrl,
+  };
+}
+
+async function checkSolanaPaymentStatus(params: {
+  address: string;
+  expectedSol: string | number;
+  sinceMs?: number;
+  forceRefresh?: boolean;
+  orderReference?: string;
+}): Promise<SolanaListenerResult> {
+  const address = params.address.trim();
+  const expectedNum = Math.max(0, Number(params.expectedSol) || 0);
+  const expectedLamports = Math.round(expectedNum * 1e9);
+  const minAcceptedLamports =
+    expectedLamports > 0 ? Math.max(1, Math.floor(expectedLamports * 0.995)) : 1;
+  const checkedAt = new Date().toISOString();
+
+  if (!address) {
+    return {
+      status: "unavailable",
+      address: "",
+      solanaRpcUrl: "",
+      expectedSol: expectedNum.toFixed(4),
+      expectedLamports,
+      receivedSol: "0.0000",
+      receivedLamports: 0,
+      txid: null,
+      confirmed: false,
+      slot: null,
+      txCount: 0,
+      checkedAt,
+      message: "No Solana address configured.",
+    };
+  }
+
+  const cutoffSec = params.sinceMs
+    ? Math.floor(params.sinceMs / 1000) - 600
+    : 0;
+
+  const { ok, txs, signatureCount, rpcUrl } = await fetchSolanaAddressTxs(
+    address,
+    Boolean(params.forceRefresh),
+    cutoffSec,
+    params.orderReference
+  );
+
+  if (!ok && txs.length === 0) {
+    return {
+      status: "unavailable",
+      address,
+      solanaRpcUrl: rpcUrl,
+      expectedSol: expectedNum.toFixed(4),
+      expectedLamports,
+      receivedSol: "0.0000",
+      receivedLamports: 0,
+      txid: null,
+      confirmed: false,
+      slot: null,
+      txCount: 0,
+      checkedAt,
+      message: "Unable to reach Solana RPC right now. Retrying automatically.",
+    };
+  }
+
+  const matchingTxs = txs.filter((tx) => {
+    const claimedBy = consumedBitcoinTxids.get(tx.signature);
+    if (claimedBy && claimedBy !== params.orderReference) return false;
+    if (cutoffSec && tx.blockTime && tx.blockTime < cutoffSec) return false;
+    return tx.lamportsToAddr > 0;
+  });
+
+  if (matchingTxs.length === 0) {
+    return {
+      status: "listening",
+      address,
+      solanaRpcUrl: rpcUrl,
+      expectedSol: expectedNum.toFixed(4),
+      expectedLamports,
+      receivedSol: "0.0000",
+      receivedLamports: 0,
+      txid: null,
+      confirmed: false,
+      slot: null,
+      txCount: signatureCount,
+      checkedAt,
+      message: "Listening on Solana Mainnet for incoming SOL transaction...",
+    };
+  }
+
+  const totalReceivedLamports = matchingTxs.reduce(
+    (sum, entry) => sum + entry.lamportsToAddr,
+    0
+  );
+  const sufficientTx =
+    matchingTxs.find((entry) => entry.lamportsToAddr >= minAcceptedLamports) ||
+    matchingTxs[0];
+  const allFinalized = matchingTxs.every(
+    (entry) => entry.confirmationStatus === "finalized"
+  );
+  const settledSufficiently = totalReceivedLamports >= minAcceptedLamports;
+
+  let status: SolanaListenerResult["status"] = "partial";
+  let message = `Partial transfer detected (${(totalReceivedLamports / 1e9).toFixed(4)} SOL received of ${expectedNum.toFixed(4)} SOL expected).`;
+
+  if (
+    settledSufficiently &&
+    (sufficientTx.confirmationStatus === "finalized" || allFinalized)
+  ) {
+    status = "confirmed";
+    message = sufficientTx.slot
+      ? `Solana payment finalized on-chain (Slot #${sufficientTx.slot}).`
+      : "Solana payment finalized on-chain.";
+  } else if (settledSufficiently) {
+    status = "detected";
+    message = sufficientTx.slot
+      ? `Incoming Solana transfer confirmed on Slot #${sufficientTx.slot} (awaiting finality).`
+      : "Incoming Solana transfer detected & confirmed on network.";
+  }
+
+  return {
+    status,
+    address,
+    solanaRpcUrl: rpcUrl,
+    expectedSol: expectedNum.toFixed(4),
+    expectedLamports,
+    receivedSol: (totalReceivedLamports / 1e9).toFixed(4),
+    receivedLamports: totalReceivedLamports,
+    txid: sufficientTx.signature,
+    confirmed: status === "confirmed",
+    slot: sufficientTx.slot,
+    txCount: signatureCount,
+    checkedAt,
+    message,
+  };
+}
+
+const ETH_RPC_URL =
+  (process.env.ETH_RPC_URL || "https://ethereum-rpc.publicnode.com").trim();
+const ETH_FALLBACK_RPC_URL = "https://ethereum-rpc.publicnode.com";
+const WEI_PER_ETH = 1_000_000_000_000_000_000n;
+
+interface EthereumParsedTx {
+  hash: string;
+  weiToAddr: bigint;
+  blockNumber: number;
+  blockTime: number;
+  confirmations: number;
+}
+
+interface EthereumListenerResult {
+  status: "listening" | "partial" | "detected" | "confirmed" | "unavailable";
+  address: string;
+  ethNetwork: string;
+  expectedEth: string;
+  expectedWei: string;
+  receivedEth: string;
+  receivedWei: string;
+  txid: string | null;
+  confirmed: boolean;
+  blockNumber: number | null;
+  confirmations: number;
+  txCount: number;
+  checkedAt: string;
+  message: string;
+}
+
+const ethereumTxCache = new Map<
+  string,
+  { txs: EthereumParsedTx[]; txCount: number; fetchedAt: number }
+>();
+const ethereumTxDetailCache = new Map<
+  string,
+  {
+    to: string;
+    valueWei: bigint;
+    blockNumber: number;
+    blockTime: number;
+    receiptSuccess: boolean;
+  }
+>();
+
+function ethDecimalToWei(value: string | number): bigint {
+  const raw = String(value ?? "0").trim();
+  if (!/^\d+(\.\d+)?$/.test(raw)) return 0n;
+  const [wholePart, fracPart = ""] = raw.split(".");
+  const paddedFrac = (fracPart + "0".repeat(18)).slice(0, 18);
+  return BigInt(wholePart) * WEI_PER_ETH + BigInt(paddedFrac);
+}
+
+function weiToEthFixed(wei: bigint, decimals = 6): string {
+  const safeWei = wei < 0n ? 0n : wei;
+  const factor = 10n ** BigInt(18 - decimals);
+  const scaled = (safeWei + factor / 2n) / factor;
+  const divisor = 10n ** BigInt(decimals);
+  const whole = scaled / divisor;
+  const frac = (scaled % divisor).toString().padStart(decimals, "0");
+  return `${whole}.${frac}`;
+}
+
+function parseHexUint(raw: unknown): number {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return Math.max(0, Math.floor(raw));
+  }
+  const text = String(raw ?? "").trim();
+  if (!text) return 0;
+  const parsed = text.startsWith("0x") ? Number.parseInt(text, 16) : Number(text);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+}
+
+function parseHexBigInt(raw: unknown): bigint {
+  const text = String(raw ?? "").trim();
+  if (!text) return 0n;
+  try {
+    return BigInt(text);
+  } catch {
+    return 0n;
+  }
+}
+
+async function postEthereumRpc<T>(
+  method: string,
+  params: unknown[]
+): Promise<{ ok: boolean; result: T | null; methodUnsupported?: boolean }> {
+  const endpoints = (process.env.ETH_RPC_URL || "").trim()
+    ? [ETH_RPC_URL]
+    : [ETH_RPC_URL, ETH_FALLBACK_RPC_URL];
+
+  let sawMethodUnsupported = false;
+  for (const rpcUrl of endpoints) {
+    try {
+      const response = await fetch(rpcUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method,
+          params,
+        }),
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!response.ok) continue;
+      const parsed = (await response.json()) as {
+        result?: T;
+        error?: { code?: number; message?: string };
+      };
+      if (parsed?.error) {
+        const msg = String(parsed.error.message || "").toLowerCase();
+        if (parsed.error.code === -32601 || msg.includes("method") || msg.includes("unsupported")) {
+          sawMethodUnsupported = true;
+        }
+        continue;
+      }
+      if (parsed && parsed.result !== undefined) {
+        return { ok: true, result: parsed.result };
+      }
+    } catch {
+      // Try next RPC endpoint
+    }
+  }
+  return { ok: false, result: null, methodUnsupported: sawMethodUnsupported };
+}
+
+async function getEthereumTxVerifiedDetails(
+  txHash: string,
+  blockTimestampHint = 0
+): Promise<{
+  to: string;
+  valueWei: bigint;
+  blockNumber: number;
+  blockTime: number;
+  receiptSuccess: boolean;
+} | null> {
+  const normalizedHash = txHash.trim().toLowerCase();
+  const cached = ethereumTxDetailCache.get(normalizedHash);
+  if (cached) return cached;
+
+  const [txRes, receiptRes] = await Promise.all([
+    postEthereumRpc<{
+      to?: string | null;
+      value?: string;
+      blockNumber?: string | null;
+    } | null>("eth_getTransactionByHash", [normalizedHash]),
+    postEthereumRpc<{
+      status?: string | null;
+      blockNumber?: string | null;
+    } | null>("eth_getTransactionReceipt", [normalizedHash]),
+  ]);
+
+  if (!txRes.ok || !txRes.result || !receiptRes.ok || !receiptRes.result) {
+    return null;
+  }
+
+  const blockNumber = parseHexUint(
+    receiptRes.result.blockNumber || txRes.result.blockNumber
+  );
+  if (blockNumber <= 0) return null;
+
+  const receiptSuccess = String(receiptRes.result.status || "").toLowerCase() === "0x1";
+  let blockTime = blockTimestampHint;
+  if (!blockTime) {
+    const blockRes = await postEthereumRpc<{ timestamp?: string } | null>(
+      "eth_getBlockByNumber",
+      ["0x" + blockNumber.toString(16), false]
+    );
+    if (blockRes.ok && blockRes.result) {
+      blockTime = parseHexUint(blockRes.result.timestamp);
+    }
+  }
+
+  const detail = {
+    to: String(txRes.result.to || "").trim().toLowerCase(),
+    valueWei: parseHexBigInt(txRes.result.value),
+    blockNumber,
+    blockTime,
+    receiptSuccess,
+  };
+  ethereumTxDetailCache.set(normalizedHash, detail);
+  if (ethereumTxDetailCache.size > 400) {
+    const firstKey = ethereumTxDetailCache.keys().next().value;
+    if (firstKey) ethereumTxDetailCache.delete(firstKey);
+  }
+  return detail;
+}
+
+async function fetchEthereumAddressTxs(
+  address: string,
+  forceRefresh = false,
+  cutoffSec = 0,
+  orderReference?: string
+): Promise<{ ok: boolean; txs: EthereumParsedTx[]; txCount: number }> {
+  const cleanAddressLower = address.trim().toLowerCase();
+  const now = Date.now();
+  const cached = ethereumTxCache.get(cleanAddressLower);
+  if (!forceRefresh && cached && now - cached.fetchedAt < 4000) {
+    return {
+      ok: true,
+      txs: cached.txs,
+      txCount: cached.txCount,
+    };
+  }
+
+  const blockNumRes = await postEthereumRpc<string>("eth_blockNumber", []);
+  if (!blockNumRes.ok || !blockNumRes.result) {
+    return {
+      ok: false,
+      txs: cached?.txs ?? [],
+      txCount: cached?.txCount ?? 0,
+    };
+  }
+
+  const latestBlock = parseHexUint(blockNumRes.result);
+  if (latestBlock <= 0) {
+    return {
+      ok: false,
+      txs: cached?.txs ?? [],
+      txCount: cached?.txCount ?? 0,
+    };
+  }
+
+  const fromBlockHex = "0x" + Math.max(0, latestBlock - 200).toString(16);
+  const alchemyRes = await postEthereumRpc<{
+    transfers?: Array<{
+      hash?: string;
+      blockNum?: string;
+      to?: string | null;
+      category?: string;
+      value?: number | null;
+      rawContract?: { value?: string | null };
+      metadata?: { blockTimestamp?: string };
+    }>;
+  }>("alchemy_getAssetTransfers", [
+    {
+      fromBlock: fromBlockHex,
+      toBlock: "latest",
+      toAddress: address.trim(),
+      category: ["external", "internal"],
+      withMetadata: true,
+      excludeZeroValue: true,
+      maxCount: "0x19",
+      order: "desc",
+    },
+  ]);
+
+  const parsedTxs: EthereumParsedTx[] = [];
+
+  if (alchemyRes.ok && alchemyRes.result && Array.isArray(alchemyRes.result.transfers)) {
+    const transfers = alchemyRes.result.transfers;
+    for (const transfer of transfers.slice(0, 15)) {
+      const txHash = String(transfer.hash || "").trim().toLowerCase();
+      if (!txHash) continue;
+      const claimedBy =
+        consumedBitcoinTxids.get(txHash) ||
+        consumedBitcoinTxids.get(String(transfer.hash || "").trim());
+      if (claimedBy && claimedBy !== orderReference) continue;
+
+      const metaTsMs = transfer.metadata?.blockTimestamp
+        ? Date.parse(transfer.metadata.blockTimestamp)
+        : 0;
+      const hintSec = Number.isFinite(metaTsMs) && metaTsMs > 0
+        ? Math.floor(metaTsMs / 1000)
+        : 0;
+      if (cutoffSec && hintSec && hintSec < cutoffSec) continue;
+
+      const detail = await getEthereumTxVerifiedDetails(txHash, hintSec);
+      if (!detail || !detail.receiptSuccess) continue;
+      if (cutoffSec && detail.blockTime && detail.blockTime < cutoffSec) continue;
+
+      let weiToAddr = 0n;
+      if (transfer.category === "internal") {
+        if (String(transfer.to || "").trim().toLowerCase() !== cleanAddressLower) {
+          continue;
+        }
+        const rawWei = parseHexBigInt(transfer.rawContract?.value);
+        weiToAddr =
+          rawWei > 0n
+            ? rawWei
+            : transfer.value && transfer.value > 0
+              ? ethDecimalToWei(transfer.value.toFixed(18))
+              : 0n;
+      } else {
+        if (detail.to !== cleanAddressLower) continue;
+        weiToAddr = detail.valueWei;
+      }
+      if (weiToAddr <= 0n) continue;
+
+      const confirmations = Math.max(1, latestBlock - detail.blockNumber + 1);
+      parsedTxs.push({
+        hash: txHash,
+        weiToAddr,
+        blockNumber: detail.blockNumber,
+        blockTime: detail.blockTime,
+        confirmations,
+      });
+    }
+
+    ethereumTxCache.set(cleanAddressLower, {
+      txs: parsedTxs,
+      txCount: transfers.length,
+      fetchedAt: now,
+    });
+    return { ok: true, txs: parsedTxs, txCount: transfers.length };
+  }
+
+  // Fallback to standard JSON-RPC block scanning (last ~20 blocks) when Alchemy endpoint is not configured
+  const startScan = Math.max(0, latestBlock - 19);
+  const blockNumbers: number[] = [];
+  for (let b = latestBlock; b >= startScan; b -= 1) {
+    blockNumbers.push(b);
+  }
+
+  let scannedCount = 0;
+  for (let i = 0; i < blockNumbers.length; i += 5) {
+    const batch = blockNumbers.slice(i, i + 5);
+    const blockResults = await Promise.all(
+      batch.map((bn) =>
+        postEthereumRpc<{
+          number?: string;
+          timestamp?: string;
+          transactions?: Array<{
+            hash?: string;
+            to?: string | null;
+            value?: string;
+          }>;
+        } | null>("eth_getBlockByNumber", ["0x" + bn.toString(16), true])
+      )
+    );
+
+    let hitCutoff = false;
+    for (const blockRes of blockResults) {
+      if (!blockRes.ok || !blockRes.result) continue;
+      const blockNumber = parseHexUint(blockRes.result.number);
+      const blockTime = parseHexUint(blockRes.result.timestamp);
+      if (cutoffSec && blockTime && blockTime < cutoffSec) {
+        hitCutoff = true;
+        continue;
+      }
+      const txsInBlock = Array.isArray(blockRes.result.transactions)
+        ? blockRes.result.transactions
+        : [];
+      for (const tx of txsInBlock) {
+        const toAddr = String(tx.to || "").trim().toLowerCase();
+        if (toAddr !== cleanAddressLower) continue;
+        const valueWei = parseHexBigInt(tx.value);
+        if (valueWei <= 0n) continue;
+        const txHash = String(tx.hash || "").trim().toLowerCase();
+        if (!txHash) continue;
+        scannedCount += 1;
+
+        const claimedBy = consumedBitcoinTxids.get(txHash);
+        if (claimedBy && claimedBy !== orderReference) continue;
+
+        const detail = await getEthereumTxVerifiedDetails(txHash, blockTime);
+        if (!detail || !detail.receiptSuccess) continue;
+        const confirmations = Math.max(1, latestBlock - detail.blockNumber + 1);
+        parsedTxs.push({
+          hash: txHash,
+          weiToAddr: valueWei,
+          blockNumber: detail.blockNumber || blockNumber,
+          blockTime: detail.blockTime || blockTime,
+          confirmations,
+        });
+      }
+    }
+    if (hitCutoff) break;
+  }
+
+  ethereumTxCache.set(cleanAddressLower, {
+    txs: parsedTxs,
+    txCount: scannedCount,
+    fetchedAt: now,
+  });
+
+  return {
+    ok: true,
+    txs: parsedTxs,
+    txCount: scannedCount,
+  };
+}
+
+async function checkEthereumPaymentStatus(params: {
+  address: string;
+  expectedEth: string | number;
+  sinceMs?: number;
+  forceRefresh?: boolean;
+  orderReference?: string;
+}): Promise<EthereumListenerResult> {
+  const address = params.address.trim();
+  const expectedWei = ethDecimalToWei(params.expectedEth);
+  const minAcceptedWei =
+    expectedWei > 0n ? (expectedWei * 995n) / 1000n || 1n : 1n;
+  const expectedEthFormatted = weiToEthFixed(expectedWei, 6);
+  const checkedAt = new Date().toISOString();
+
+  if (!address || !/^0x[0-9a-fA-F]{40}$/.test(address)) {
+    return {
+      status: "unavailable",
+      address,
+      ethNetwork: "Ethereum Mainnet",
+      expectedEth: expectedEthFormatted,
+      expectedWei: expectedWei.toString(),
+      receivedEth: "0.000000",
+      receivedWei: "0",
+      txid: null,
+      confirmed: false,
+      blockNumber: null,
+      confirmations: 0,
+      txCount: 0,
+      checkedAt,
+      message: "No valid Ethereum address configured.",
+    };
+  }
+
+  const cutoffSec = params.sinceMs
+    ? Math.floor(params.sinceMs / 1000) - 600
+    : 0;
+
+  const { ok, txs, txCount } = await fetchEthereumAddressTxs(
+    address,
+    Boolean(params.forceRefresh),
+    cutoffSec,
+    params.orderReference
+  );
+
+  if (!ok && txs.length === 0) {
+    return {
+      status: "unavailable",
+      address,
+      ethNetwork: "Ethereum Mainnet",
+      expectedEth: expectedEthFormatted,
+      expectedWei: expectedWei.toString(),
+      receivedEth: "0.000000",
+      receivedWei: "0",
+      txid: null,
+      confirmed: false,
+      blockNumber: null,
+      confirmations: 0,
+      txCount: 0,
+      checkedAt,
+      message: "Unable to reach Ethereum RPC right now. Retrying automatically.",
+    };
+  }
+
+  const matchingTxs = txs.filter((tx) => {
+    const claimedBy = consumedBitcoinTxids.get(tx.hash);
+    if (claimedBy && claimedBy !== params.orderReference) return false;
+    if (cutoffSec && tx.blockTime && tx.blockTime < cutoffSec) return false;
+    return tx.weiToAddr > 0n;
+  });
+
+  if (matchingTxs.length === 0) {
+    return {
+      status: "listening",
+      address,
+      ethNetwork: "Ethereum Mainnet",
+      expectedEth: expectedEthFormatted,
+      expectedWei: expectedWei.toString(),
+      receivedEth: "0.000000",
+      receivedWei: "0",
+      txid: null,
+      confirmed: false,
+      blockNumber: null,
+      confirmations: 0,
+      txCount,
+      checkedAt,
+      message: "Listening on Ethereum Mainnet for incoming ETH transaction...",
+    };
+  }
+
+  const totalReceivedWei = matchingTxs.reduce(
+    (sum, entry) => sum + entry.weiToAddr,
+    0n
+  );
+  const sufficientTx =
+    matchingTxs.find((entry) => entry.weiToAddr >= minAcceptedWei) ||
+    matchingTxs[0];
+  const receivedEthFormatted = weiToEthFixed(totalReceivedWei, 6);
+  const settledSufficiently = totalReceivedWei >= minAcceptedWei;
+
+  let status: EthereumListenerResult["status"] = "partial";
+  let message = `Partial transfer detected (${receivedEthFormatted} ETH received of ${expectedEthFormatted} ETH expected).`;
+
+  if (settledSufficiently && sufficientTx.confirmations >= 2) {
+    status = "confirmed";
+    message = `Ethereum payment confirmed on-chain (Block #${sufficientTx.blockNumber}, ${sufficientTx.confirmations} confirmations).`;
+  } else if (settledSufficiently) {
+    status = "detected";
+    message = `Incoming Ethereum transfer detected on Block #${sufficientTx.blockNumber} (awaiting second block confirmation).`;
+  }
+
+  return {
+    status,
+    address,
+    ethNetwork: "Ethereum Mainnet",
+    expectedEth: expectedEthFormatted,
+    expectedWei: expectedWei.toString(),
+    receivedEth: receivedEthFormatted,
+    receivedWei: totalReceivedWei.toString(),
+    txid: sufficientTx.hash,
+    confirmed: status === "confirmed",
+    blockNumber: sufficientTx.blockNumber,
+    confirmations: sufficientTx.confirmations,
+    txCount,
+    checkedAt,
+    message,
+  };
+}
+
 function getRequestBaseUrl(req: Request): string {
   const cfg = getPaymentGatewayConfig();
   if (cfg.appBaseUrl) {
@@ -3386,6 +4284,12 @@ app.get("/checkout", async (req: Request, res: Response) => {
   if (!req.session.btcCheckoutStartedAt) {
     req.session.btcCheckoutStartedAt = Date.now();
   }
+  if (!req.session.solCheckoutStartedAt) {
+    req.session.solCheckoutStartedAt = Date.now();
+  }
+  if (!req.session.ethCheckoutStartedAt) {
+    req.session.ethCheckoutStartedAt = Date.now();
+  }
 
   const cid = ensureCartId(req);
   const checkoutToken = issueCheckoutToken(req, cid);
@@ -3430,6 +4334,8 @@ app.get("/checkout", async (req: Request, res: Response) => {
       checkout_token: checkoutToken,
       active_step: 1,
       btc_notice: null,
+      sol_notice: null,
+      eth_notice: null,
       form_values: {
         name: "",
         email: "",
@@ -3532,6 +4438,8 @@ app.post("/checkout", async (req: Request, res: Response) => {
     opts?: {
       tokenToUse?: string;
       btcNotice?: { title: string; body: string; amount?: string; address?: string } | null;
+      solNotice?: { title: string; body: string; amount?: string; address?: string } | null;
+      ethNotice?: { title: string; body: string; amount?: string; address?: string } | null;
     }
   ) => {
     const freshToken = opts?.tokenToUse || issueCheckoutToken(req, cid);
@@ -3553,6 +4461,8 @@ app.post("/checkout", async (req: Request, res: Response) => {
         checkout_token: freshToken,
         active_step: step,
         btc_notice: opts?.btcNotice ?? null,
+        sol_notice: opts?.solNotice ?? null,
+        eth_notice: opts?.ethNotice ?? null,
         form_values: formValues,
         messages: errorMessages,
       });
@@ -3583,7 +4493,8 @@ app.post("/checkout", async (req: Request, res: Response) => {
       existing &&
       (existing.payment_status === "paid" ||
         existing.payment_status === "confirmed" ||
-        existing.payment_status === "mempool")
+        existing.payment_status === "mempool" ||
+        existing.payment_status === "detected")
     ) {
       redirectWithSession(
         req,
@@ -3647,7 +4558,7 @@ app.post("/checkout", async (req: Request, res: Response) => {
     return;
   }
 
-  // Handle Direct Cryptocurrency Settlement (BTC with Mempool Listener, ETH, SOL)
+  // Handle Direct Cryptocurrency Settlement (BTC Mempool Listener, SOL Mainnet Listener, ETH)
   if (isCryptoMethod) {
     const selectedCrypto = cryptoOptions[normalizedMethod as CryptoMethodKey];
     if (!selectedCrypto.walletAddress) {
@@ -3658,6 +4569,8 @@ app.post("/checkout", async (req: Request, res: Response) => {
     }
 
     let verifiedBtcStatus: BitcoinListenerResult | null = null;
+    let verifiedSolStatus: SolanaListenerResult | null = null;
+    let verifiedEthStatus: EthereumListenerResult | null = null;
     if (selectedCrypto.key === "bitcoin") {
       verifiedBtcStatus = await checkBitcoinPaymentStatus({
         address: selectedCrypto.walletAddress,
@@ -3697,6 +4610,88 @@ app.post("/checkout", async (req: Request, res: Response) => {
           };
         }
         renderAtStep(5, [], { btcNotice });
+        return;
+      }
+    } else if (selectedCrypto.key === "solana") {
+      verifiedSolStatus = await checkSolanaPaymentStatus({
+        address: selectedCrypto.walletAddress,
+        expectedSol: selectedCrypto.amount,
+        sinceMs: req.session.solCheckoutStartedAt || Date.now(),
+        forceRefresh: true,
+      });
+
+      if (
+        verifiedSolStatus.status !== "detected" &&
+        verifiedSolStatus.status !== "confirmed"
+      ) {
+        let solNotice: {
+          title: string;
+          body: string;
+          amount?: string;
+          address?: string;
+        };
+        if (verifiedSolStatus.status === "partial") {
+          solNotice = {
+            title: "Partial Solana Transfer Received",
+            body: `We detected ${verifiedSolStatus.receivedSol} SOL so far. Please send the remaining balance below — your order confirmation slip will appear automatically once full payment arrives.`,
+            amount: selectedCrypto.amount,
+            address: selectedCrypto.walletAddress,
+          };
+        } else if (verifiedSolStatus.status === "unavailable") {
+          solNotice = {
+            title: "Verifying Solana Connection",
+            body: "Unable to reach Solana Mainnet RPC at this moment. Please wait a few seconds and try again.",
+          };
+        } else {
+          solNotice = {
+            title: "Awaiting Your Solana Transfer",
+            body: "No Solana transfer has been detected yet. Please send the exact amount shown below — your order confirmation slip will appear automatically once your transfer is confirmed.",
+            amount: selectedCrypto.amount,
+            address: selectedCrypto.walletAddress,
+          };
+        }
+        renderAtStep(5, [], { solNotice });
+        return;
+      }
+    } else if (selectedCrypto.key === "ethereum") {
+      verifiedEthStatus = await checkEthereumPaymentStatus({
+        address: selectedCrypto.walletAddress,
+        expectedEth: selectedCrypto.amount,
+        sinceMs: req.session.ethCheckoutStartedAt || Date.now(),
+        forceRefresh: true,
+      });
+
+      if (
+        verifiedEthStatus.status !== "detected" &&
+        verifiedEthStatus.status !== "confirmed"
+      ) {
+        let ethNotice: {
+          title: string;
+          body: string;
+          amount?: string;
+          address?: string;
+        };
+        if (verifiedEthStatus.status === "partial") {
+          ethNotice = {
+            title: "Partial Ethereum Transfer Received",
+            body: `We detected ${verifiedEthStatus.receivedEth} ETH so far. Please send the remaining balance below — your order confirmation slip will appear automatically once full payment arrives.`,
+            amount: selectedCrypto.amount,
+            address: selectedCrypto.walletAddress,
+          };
+        } else if (verifiedEthStatus.status === "unavailable") {
+          ethNotice = {
+            title: "Verifying Ethereum Connection",
+            body: "Unable to reach Ethereum Mainnet RPC at this moment. Please wait a few seconds and try again.",
+          };
+        } else {
+          ethNotice = {
+            title: "Awaiting Your Ethereum Transfer",
+            body: "No Ethereum transfer has been detected yet. Please send the exact amount shown below — your order confirmation slip will appear automatically once your transfer is confirmed.",
+            amount: selectedCrypto.amount,
+            address: selectedCrypto.walletAddress,
+          };
+        }
+        renderAtStep(5, [], { ethNotice });
         return;
       }
     }
@@ -3765,6 +4760,34 @@ app.post("/checkout", async (req: Request, res: Response) => {
         }
       }
       req.session.btcCheckoutStartedAt = undefined;
+    } else if (verifiedSolStatus) {
+      order.payment_status =
+        verifiedSolStatus.status === "confirmed" ? "confirmed" : "detected";
+      order.verified_at = nowIso;
+      if (verifiedSolStatus.txid) {
+        order.payment_txid = verifiedSolStatus.txid;
+        order.payment_received_amount = verifiedSolStatus.receivedSol;
+        consumedBitcoinTxids.set(verifiedSolStatus.txid, order.reference);
+        inventoryStore.recordConsumedTxid(verifiedSolStatus.txid, order.reference);
+        if (verifiedSolStatus.slot) {
+          order.payment_block_height = verifiedSolStatus.slot;
+        }
+      }
+      req.session.solCheckoutStartedAt = undefined;
+    } else if (verifiedEthStatus) {
+      order.payment_status =
+        verifiedEthStatus.status === "confirmed" ? "confirmed" : "detected";
+      order.verified_at = nowIso;
+      if (verifiedEthStatus.txid) {
+        order.payment_txid = verifiedEthStatus.txid;
+        order.payment_received_amount = verifiedEthStatus.receivedEth;
+        consumedBitcoinTxids.set(verifiedEthStatus.txid, order.reference);
+        inventoryStore.recordConsumedTxid(verifiedEthStatus.txid, order.reference);
+        if (verifiedEthStatus.blockNumber) {
+          order.payment_block_height = verifiedEthStatus.blockNumber;
+        }
+      }
+      req.session.ethCheckoutStartedAt = undefined;
     }
 
     tokenRecord.orderReference = order.reference;
@@ -3940,6 +4963,122 @@ app.get("/api/bitcoin/listen", async (req: Request, res: Response) => {
       inventoryStore.recordConsumedTxid(result.txid, order.reference);
       if (result.blockHeight) {
         order.payment_block_height = result.blockHeight;
+      }
+    }
+    orderByReference.set(order.reference, order);
+    inventoryStore.saveOrder(order);
+    if (cid) orderStore.set(cid, order);
+    if (req.session.order?.reference === order.reference) {
+      req.session.order = order;
+    }
+  }
+
+  res.setHeader("Cache-Control", "no-store");
+  res.json(result);
+});
+
+app.get("/api/solana/listen", async (req: Request, res: Response) => {
+  const ref = String(req.query.reference ?? "").trim().toUpperCase();
+  const forceRefresh = req.query.refresh === "1";
+  const cid = getRequestCartId(req);
+  const order = ref
+    ? orderByReference.get(ref) ||
+      (req.session.order?.reference === ref ? req.session.order : undefined)
+    : undefined;
+
+  const solWallet = getCryptoWallets().solana;
+  const expectedSol =
+    order && order.payment_method === "solana"
+      ? order.crypto_amount
+      : String(req.query.expected_sol ?? "0");
+  const address =
+    order && order.payment_method === "solana"
+      ? order.wallet_address
+      : solWallet;
+
+  const result = await checkSolanaPaymentStatus({
+    address,
+    expectedSol,
+    sinceMs: order
+      ? order.created_at_ms
+      : req.session.solCheckoutStartedAt || Date.now(),
+    forceRefresh,
+    orderReference: order?.reference,
+  });
+
+  if (order && order.payment_method === "solana") {
+    if (result.status === "confirmed") {
+      order.payment_status = "confirmed";
+    } else if (result.status === "detected") {
+      order.payment_status = "detected";
+    } else if (result.status === "partial") {
+      order.payment_status = "partial";
+    }
+    if (result.txid) {
+      order.payment_txid = result.txid;
+      order.payment_received_amount = result.receivedSol;
+      consumedBitcoinTxids.set(result.txid, order.reference);
+      inventoryStore.recordConsumedTxid(result.txid, order.reference);
+      if (result.slot) {
+        order.payment_block_height = result.slot;
+      }
+    }
+    orderByReference.set(order.reference, order);
+    inventoryStore.saveOrder(order);
+    if (cid) orderStore.set(cid, order);
+    if (req.session.order?.reference === order.reference) {
+      req.session.order = order;
+    }
+  }
+
+  res.setHeader("Cache-Control", "no-store");
+  res.json(result);
+});
+
+app.get("/api/ethereum/listen", async (req: Request, res: Response) => {
+  const ref = String(req.query.reference ?? "").trim().toUpperCase();
+  const forceRefresh = req.query.refresh === "1";
+  const cid = getRequestCartId(req);
+  const order = ref
+    ? orderByReference.get(ref) ||
+      (req.session.order?.reference === ref ? req.session.order : undefined)
+    : undefined;
+
+  const ethWallet = getCryptoWallets().ethereum;
+  const expectedEth =
+    order && order.payment_method === "ethereum"
+      ? order.crypto_amount
+      : String(req.query.expected_eth ?? "0");
+  const address =
+    order && order.payment_method === "ethereum"
+      ? order.wallet_address
+      : ethWallet;
+
+  const result = await checkEthereumPaymentStatus({
+    address,
+    expectedEth,
+    sinceMs: order
+      ? order.created_at_ms
+      : req.session.ethCheckoutStartedAt || Date.now(),
+    forceRefresh,
+    orderReference: order?.reference,
+  });
+
+  if (order && order.payment_method === "ethereum") {
+    if (result.status === "confirmed") {
+      order.payment_status = "confirmed";
+    } else if (result.status === "detected") {
+      order.payment_status = "detected";
+    } else if (result.status === "partial") {
+      order.payment_status = "partial";
+    }
+    if (result.txid) {
+      order.payment_txid = result.txid;
+      order.payment_received_amount = result.receivedEth;
+      consumedBitcoinTxids.set(result.txid, order.reference);
+      inventoryStore.recordConsumedTxid(result.txid, order.reference);
+      if (result.blockNumber) {
+        order.payment_block_height = result.blockNumber;
       }
     }
     orderByReference.set(order.reference, order);
@@ -4167,6 +5306,78 @@ app.get("/checkout-success", async (req: Request, res: Response) => {
       pushFlash(
         req,
         `No Bitcoin transfer detected yet for ${order.crypto_amount} BTC. Please complete your BTC transfer before viewing your order confirmation slip.`
+      );
+      redirectWithSession(req, res, "/checkout", cid);
+      return;
+    }
+  } else if (order.payment_method === "solana") {
+    const solListener = await checkSolanaPaymentStatus({
+      address: order.wallet_address,
+      expectedSol: order.crypto_amount,
+      sinceMs: order.created_at_ms,
+      forceRefresh: order.payment_status !== "confirmed",
+      orderReference: order.reference,
+    });
+    if (solListener.status === "confirmed") {
+      order.payment_status = "confirmed";
+    } else if (solListener.status === "detected") {
+      order.payment_status = "detected";
+    }
+    if (solListener.txid) {
+      order.payment_txid = solListener.txid;
+      order.payment_received_amount = solListener.receivedSol;
+      consumedBitcoinTxids.set(solListener.txid, order.reference);
+      inventoryStore.recordConsumedTxid(solListener.txid, order.reference);
+      if (solListener.slot) {
+        order.payment_block_height = solListener.slot;
+      }
+    }
+    inventoryStore.saveOrder(order);
+
+    if (
+      order.payment_status !== "detected" &&
+      order.payment_status !== "mempool" &&
+      order.payment_status !== "confirmed"
+    ) {
+      pushFlash(
+        req,
+        `No Solana transfer detected yet for ${order.crypto_amount} SOL. Please complete your SOL transfer before viewing your order confirmation slip.`
+      );
+      redirectWithSession(req, res, "/checkout", cid);
+      return;
+    }
+  } else if (order.payment_method === "ethereum") {
+    const ethListener = await checkEthereumPaymentStatus({
+      address: order.wallet_address,
+      expectedEth: order.crypto_amount,
+      sinceMs: order.created_at_ms,
+      forceRefresh: order.payment_status !== "confirmed",
+      orderReference: order.reference,
+    });
+    if (ethListener.status === "confirmed") {
+      order.payment_status = "confirmed";
+    } else if (ethListener.status === "detected") {
+      order.payment_status = "detected";
+    }
+    if (ethListener.txid) {
+      order.payment_txid = ethListener.txid;
+      order.payment_received_amount = ethListener.receivedEth;
+      consumedBitcoinTxids.set(ethListener.txid, order.reference);
+      inventoryStore.recordConsumedTxid(ethListener.txid, order.reference);
+      if (ethListener.blockNumber) {
+        order.payment_block_height = ethListener.blockNumber;
+      }
+    }
+    inventoryStore.saveOrder(order);
+
+    if (
+      order.payment_status !== "detected" &&
+      order.payment_status !== "mempool" &&
+      order.payment_status !== "confirmed"
+    ) {
+      pushFlash(
+        req,
+        `No Ethereum transfer detected yet for ${order.crypto_amount} ETH. Please complete your ETH transfer before viewing your order confirmation slip.`
       );
       redirectWithSession(req, res, "/checkout", cid);
       return;
